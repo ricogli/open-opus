@@ -11,6 +11,7 @@ mod theme;
 use app::OpenOpusApp;
 use eframe::egui;
 use std::fs;
+use std::sync::Arc;
 
 fn log_and_show_error(title: &str, msg: &str) {
     let log_path = std::env::temp_dir().join("open-opus-crash.log");
@@ -68,6 +69,63 @@ fn setup_cjk_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::wgpu::{DeviceType, InstanceDescriptor};
+
+    let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
+    cfg.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(
+        eframe::egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: InstanceDescriptor {
+                backends: eframe::wgpu::Backends::DX12
+                    | eframe::wgpu::Backends::VULKAN
+                    | eframe::wgpu::Backends::GL,
+                ..Default::default()
+            },
+            // Smart adapter selector:
+            // 1. Prefer real hardware GPU (DiscreteGpu / IntegratedGpu / VirtualGpu)
+            // 2. Automatically fall back to Microsoft Basic Render Driver (WARP CPU)
+            //    so Win11 VMs (PVE, Hyper-V, VMware, RDP) always start cleanly!
+            native_adapter_selector: Some(Arc::new(|adapters, surface| {
+                let compatible: Vec<_> = adapters
+                    .iter()
+                    .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                    .collect();
+
+                let picked = compatible
+                    .iter()
+                    .find(|a| a.get_info().device_type == DeviceType::DiscreteGpu)
+                    .or_else(|| {
+                        compatible
+                            .iter()
+                            .find(|a| a.get_info().device_type == DeviceType::IntegratedGpu)
+                    })
+                    .or_else(|| {
+                        compatible
+                            .iter()
+                            .find(|a| a.get_info().device_type == DeviceType::VirtualGpu)
+                    })
+                    .or_else(|| {
+                        compatible
+                            .iter()
+                            .find(|a| a.get_info().device_type == DeviceType::Cpu)
+                    })
+                    .or_else(|| compatible.first());
+
+                if let Some(adapter) = picked {
+                    Ok((*adapter).clone())
+                } else {
+                    Err(format!(
+                        "No compatible graphics adapter found (scanned {} adapter(s))",
+                        adapters.len()
+                    ))
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    cfg
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_and_show_error("OpenOpus 启动/运行异常", &info.to_string());
@@ -78,6 +136,7 @@ fn main() {
             .with_title("OpenOpus — 开源 Rust 双栏文件管理器")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([860.0, 520.0]),
+        wgpu_options: build_wgpu_options(),
         ..Default::default()
     };
 
