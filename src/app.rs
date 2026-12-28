@@ -1,19 +1,20 @@
 use crate::dopus_config::DopusConfig;
 use crate::fs_ops::{
     build_breadcrumb_segments, calc_folder_size, compute_batch_new_name, compute_ext_breakdown,
-    find_duplicates, format_relative_date, get_disk_space, is_modified_within_30_days, list_drives,
-    list_subdirs, load_config, load_preview, open_terminal_at, read_collection_entries,
-    read_directory, read_directory_expanded, read_directory_flat, read_zip_entries,
-    reveal_in_explorer, save_config, search_files, spawn_archive_zip, spawn_copy_or_move,
-    spawn_delete, spawn_extract_zip, sync_compare_dirs, OpControl,
+    decode_thumbnail_rgba, find_duplicates, format_relative_date, get_disk_space, is_image_ext,
+    is_modified_within_30_days, list_drives, list_subdirs, load_config, load_preview,
+    open_terminal_at, read_collection_entries, read_directory, read_directory_expanded,
+    read_directory_flat, read_zip_entries, reveal_in_explorer, save_config, search_files,
+    spawn_archive_zip, spawn_copy_or_move, spawn_delete, spawn_extract_zip, sync_compare_dirs,
+    OpControl,
 };
 use crate::icons::{
     draw_chevron, draw_drive_icon, draw_file_icon, draw_folder_icon, draw_zip_icon, tool_button,
     ToolIcon,
 };
 use crate::models::{
-    AppConfig, BatchCaseMode, BatchRenameRule, DuplicateGroup, FileEntry, OpEvent, PaneSide,
-    PaneState, PreviewData, PreviewKind, SearchHit, SortColumn, SortOrder, SyncDiffItem,
+    AppConfig, BatchCaseMode, BatchRenameRule, DisplayMode, DuplicateGroup, FileEntry, OpEvent,
+    PaneSide, PaneState, PreviewData, PreviewKind, SearchHit, SortColumn, SortOrder, SyncDiffItem,
     SyncStatus, TabState, ViewMode,
 };
 use crate::shell_icons::ShellIconCache;
@@ -111,6 +112,16 @@ enum BgEvent {
         zip_path: PathBuf,
         result: Result<Vec<FileEntry>, String>,
     },
+    DirEntriesReady {
+        pane: PaneSide,
+        tab_id: u64,
+        gen_id: u64,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    ThumbReady {
+        path: PathBuf,
+        rgba: Option<(usize, usize, Vec<u8>)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +156,8 @@ pub struct OpenOpusApp {
     active_op: Option<ActiveOpProgress>,
     op_ctrl: OpControl,
     shell_icons: ShellIconCache,
+    thumb_cache: HashMap<PathBuf, Option<TextureHandle>>,
+    thumb_pending: HashSet<PathBuf>,
     focus_address_bar: Option<PaneSide>,
     focus_filter_bar: Option<PaneSide>,
     editing_address: Option<PaneSide>,
@@ -237,6 +250,8 @@ impl OpenOpusApp {
             active_op: None,
             op_ctrl: OpControl::new(),
             shell_icons: ShellIconCache::default(),
+            thumb_cache: HashMap::new(),
+            thumb_pending: HashSet::new(),
             focus_address_bar: None,
             focus_filter_bar: None,
             editing_address: None,
@@ -304,12 +319,54 @@ impl OpenOpusApp {
         }
     }
 
+    /// Non-blocking async directory loader: scans Standard / Expandable / FlatView off the UI thread.
+    fn spawn_load_pane_tab(&mut self, side: PaneSide) {
+        let show_hidden = self.config.show_hidden;
+        self.bg_gen += 1;
+        let gen_id = self.bg_gen;
+        let tab = self.pane_mut(side).tab_mut();
+        tab.error_msg = None;
+        tab.loading_dir = true;
+        tab.dir_gen = gen_id;
+
+        let tab_id = tab.id;
+        let path = tab.path.clone();
+        let view_mode = tab.view_mode;
+        let expanded = tab.expanded_inline.clone();
+        let sort_col = tab.sort_col;
+        let sort_order = tab.sort_order;
+        let zip_archive = tab.zip_archive.clone();
+        let tx = self.bg_tx.clone();
+
+        std::thread::spawn(move || {
+            let result = if let Some(zp) = zip_archive {
+                read_zip_entries(&zp)
+            } else {
+                match view_mode {
+                    ViewMode::Standard => {
+                        if expanded.is_empty() {
+                            read_directory(&path)
+                        } else {
+                            read_directory_expanded(&path, &expanded, show_hidden, sort_col, sort_order)
+                        }
+                    }
+                    ViewMode::FlatView => read_directory_flat(&path, 5000),
+                }
+            };
+            let _ = tx.send(BgEvent::DirEntriesReady {
+                pane: side,
+                tab_id,
+                gen_id,
+                result,
+            });
+        });
+    }
+
     fn navigate_pane(&mut self, side: PaneSide, target: PathBuf, push_history: bool) {
         if !target.exists() {
             self.set_status(format!("路径不存在: {}", target.display()), true);
             return;
         }
-        let show_hidden = self.config.show_hidden;
         let tab = self.pane_mut(side).tab_mut();
         tab.zip_archive = None;
         tab.collection_name = None;
@@ -323,7 +380,7 @@ impl OpenOpusApp {
         tab.address_input = target.to_string_lossy().to_string();
         tab.selected.clear();
         tab.last_clicked_idx = None;
-        Self::load_tab_entries(tab, show_hidden);
+        self.spawn_load_pane_tab(side);
 
         match side {
             PaneSide::Left => self.config.last_left_path = Some(target),
@@ -359,9 +416,7 @@ impl OpenOpusApp {
     }
 
     fn refresh_pane(&mut self, side: PaneSide) {
-        let show_hidden = self.config.show_hidden;
-        let tab = self.pane_mut(side).tab_mut();
-        Self::load_tab_entries(tab, show_hidden);
+        self.spawn_load_pane_tab(side);
         self.tree_cache.clear();
     }
 
@@ -656,7 +711,6 @@ impl OpenOpusApp {
 
     fn toggle_flat_view(&mut self) {
         let side = self.active_pane;
-        let show_hidden = self.config.show_hidden;
         let tab = self.pane_mut(side).tab_mut();
         tab.view_mode = match tab.view_mode {
             ViewMode::Standard => ViewMode::FlatView,
@@ -664,9 +718,9 @@ impl OpenOpusApp {
         };
         let mode_name = match tab.view_mode {
             ViewMode::Standard => "标准视图",
-            ViewMode::FlatView => "平铺视图 (Flat View · 最多5000项)",
+            ViewMode::FlatView => "平铺视图 (Flat View · 异步加载)",
         };
-        Self::load_tab_entries(tab, show_hidden);
+        self.spawn_load_pane_tab(side);
         self.set_status(format!("已切换至 {}", mode_name), false);
     }
 
@@ -703,9 +757,50 @@ impl OpenOpusApp {
         self.set_status(format!("正在后台计算 {} 个文件夹大小...", n), false);
     }
 
-    fn poll_bg_events(&mut self) {
+    fn poll_bg_events(&mut self, ctx: &Context) {
         while let Ok(ev) = self.bg_rx.try_recv() {
             match ev {
+                BgEvent::DirEntriesReady {
+                    pane,
+                    tab_id,
+                    gen_id,
+                    result,
+                } => {
+                    let show_hidden = self.config.show_hidden;
+                    if let Some(tab) = self.pane_mut(pane).tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if tab.dir_gen == gen_id {
+                            tab.loading_dir = false;
+                            match result {
+                                Ok(entries) => {
+                                    tab.entries = entries;
+                                    tab.selected.retain(|p| tab.entries.iter().any(|e| &e.path == p));
+                                    tab.apply_sort_and_filter(show_hidden);
+                                    tab.error_msg = None;
+                                }
+                                Err(err) => {
+                                    tab.entries.clear();
+                                    tab.filtered_indices.clear();
+                                    tab.error_msg = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                BgEvent::ThumbReady { path, rgba } => {
+                    self.thumb_pending.remove(&path);
+                    if self.thumb_cache.len() > 400 {
+                        self.thumb_cache.clear();
+                    }
+                    let handle = rgba.map(|(w, h, bytes)| {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes);
+                        ctx.load_texture(
+                            format!("thumb_{}", path.display()),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    self.thumb_cache.insert(path, handle);
+                }
                 BgEvent::DuplicatesReady { gen_id, groups } => {
                     if let ModalState::DuplicateFinder {
                         root,
@@ -1203,6 +1298,18 @@ impl OpenOpusApp {
                 {
                     self.config.show_tree = !self.config.show_tree;
                     save_config(&self.config);
+                }
+                let thumb_active =
+                    self.pane(self.active_pane).tab().display_mode == DisplayMode::Thumbnails;
+                if toggle_btn(ui, "缩略图", thumb_active)
+                    .on_hover_text("切换列表视图 / 缩略图网格视图")
+                    .clicked()
+                {
+                    let tab = self.pane_mut(self.active_pane).tab_mut();
+                    tab.display_mode = match tab.display_mode {
+                        DisplayMode::Details => DisplayMode::Thumbnails,
+                        DisplayMode::Thumbnails => DisplayMode::Details,
+                    };
                 }
             });
         });
@@ -1836,8 +1943,18 @@ impl OpenOpusApp {
                 );
             }
 
-            // File Table (reserve exact bottom height for Tabs ~28px + Status Bar ~26px + padding ~8px)
+            if self.pane(side).tab().loading_dir {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.spinner();
+                    ui.label(RichText::new("正在后台加载目录...").small().color(p.text_status));
+                });
+                ui.ctx().request_repaint();
+            }
+
+            // File Table or Thumbnail Grid (reserve exact bottom height for Tabs + Status Bar)
             let avail_h = (ui.available_height() - 64.0).max(120.0);
+            let cur_display_mode = self.pane(side).tab().display_mode;
             let show_rel = self.pane(side).tab().view_mode == ViewMode::FlatView;
             let (cur_sort_col, cur_sort_order) = {
                 let t = self.pane(side).tab();
@@ -1871,6 +1988,146 @@ impl OpenOpusApp {
             }
             let trailing_w = (pane_avail_w - name_w - ext_w - size_w - date_w - 8.0).max(0.0);
 
+            if cur_display_mode == DisplayMode::Thumbnails {
+                ScrollArea::vertical()
+                    .id_salt(format!("thumb_scroll_{:?}", side))
+                    .max_height(avail_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let card_w = 118.0_f32;
+                        let card_h = 114.0_f32;
+                        let cols = ((ui.available_width() / (card_w + 8.0)).floor() as usize).max(1);
+                        let rows_n = (row_count + cols - 1) / cols;
+                        for r_i in 0..rows_n {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for c_i in 0..cols {
+                                    let idx = r_i * cols + c_i;
+                                    if idx >= row_count {
+                                        break;
+                                    }
+                                    let entry = {
+                                        let tab = self.pane(side).tab();
+                                        tab.entries[tab.filtered_indices[idx]].clone()
+                                    };
+                                    let is_selected = self.pane(side).tab().selected.contains(&entry.path);
+                                    let is_recent = !is_selected
+                                        && is_modified_within_30_days(entry.modified.as_ref());
+                                    let card_bg = if is_selected {
+                                        p.bg_row_selected
+                                    } else if is_recent {
+                                        p.bg_mod30
+                                    } else {
+                                        p.bg_row_alt
+                                    };
+                                    let (crect, cresp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                    ui.painter().rect_filled(crect, 3.0, card_bg);
+                                    let stroke_col = if is_selected {
+                                        p.border_active
+                                    } else if cresp.hovered() {
+                                        p.border_active
+                                    } else {
+                                        p.border_subtle
+                                    };
+                                    ui.painter().rect_stroke(
+                                        crect,
+                                        3.0,
+                                        Stroke::new(if is_selected { 1.5_f32 } else { 1.0_f32 }, stroke_col),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    // Thumbnail / Icon area
+                                    let img_area = egui::Rect::from_min_size(
+                                        egui::pos2(crect.left() + 6.0, crect.top() + 6.0),
+                                        Vec2::new(card_w - 12.0, 76.0),
+                                    );
+                                    if !entry.is_dir && is_image_ext(&entry.ext) {
+                                        if let Some(maybe_tex) = self.thumb_cache.get(&entry.path) {
+                                            if let Some(tex) = maybe_tex {
+                                                let tsz = tex.size_vec2();
+                                                let scale = (img_area.width() / tsz.x.max(1.0))
+                                                    .min(img_area.height() / tsz.y.max(1.0))
+                                                    .min(1.0);
+                                                let draw_sz = tsz * scale;
+                                                let r_img = egui::Rect::from_center_size(img_area.center(), draw_sz);
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    r_img,
+                                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    egui::Color32::WHITE,
+                                                );
+                                            }
+                                        } else if !self.thumb_pending.contains(&entry.path) {
+                                            self.thumb_pending.insert(entry.path.clone());
+                                            let p_clone = entry.path.clone();
+                                            let tx = self.bg_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let rgba = decode_thumbnail_rgba(&p_clone, 112);
+                                                let _ = tx.send(BgEvent::ThumbReady { path: p_clone, rgba });
+                                            });
+                                            ui.ctx().request_repaint();
+                                        }
+                                    } else if entry.is_dir {
+                                        let mut iui = ui.new_child(
+                                            egui::UiBuilder::new().max_rect(
+                                                egui::Rect::from_center_size(img_area.center(), Vec2::new(28.0, 24.0)),
+                                            ),
+                                        );
+                                        draw_folder_icon(&mut iui, egui::Color32::from_rgb(0xf6, 0xc9, 0x45));
+                                    } else if let Some(tex) = self.shell_icons.get_icon(ui.ctx(), &entry.path, &entry.ext, false) {
+                                        let r_img = egui::Rect::from_center_size(img_area.center(), Vec2::new(32.0, 32.0));
+                                        ui.painter().image(
+                                            tex.id(),
+                                            r_img,
+                                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+
+                                    // Truncated filename label at bottom of card
+                                    let short_name: String = if entry.name.chars().count() > 14 {
+                                        format!("{}…", entry.name.chars().take(13).collect::<String>())
+                                    } else {
+                                        entry.name.clone()
+                                    };
+                                    let galley = ui.painter().layout_no_wrap(
+                                        short_name,
+                                        egui::FontId::proportional(11.5),
+                                        if is_selected { egui::Color32::WHITE } else { p.text_primary },
+                                    );
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            crect.center().x - galley.size().x * 0.5,
+                                            crect.bottom() - 22.0,
+                                        ),
+                                        galley,
+                                        if is_selected { egui::Color32::WHITE } else { p.text_primary },
+                                    );
+
+                                    if cresp.clicked() {
+                                        set_active = true;
+                                        let tab = self.pane_mut(side).tab_mut();
+                                        if !ctrl_down {
+                                            tab.selected.clear();
+                                        }
+                                        tab.selected.insert(entry.path.clone());
+                                        tab.last_clicked_idx = Some(idx);
+                                    }
+                                    if cresp.double_clicked() {
+                                        set_active = true;
+                                        if entry.is_dir {
+                                            nav_to = Some(entry.path.clone());
+                                        } else if entry.ext.eq_ignore_ascii_case("zip") {
+                                            self.enter_zip_archive(side, entry.path.clone());
+                                        } else {
+                                            open_file_path = Some(entry.path.clone());
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+            } else {
             let table_outer = ScrollArea::vertical()
                 .id_salt(format!("table_scroll_{:?}", side))
                 .max_height(avail_h)
@@ -2510,6 +2767,7 @@ impl OpenOpusApp {
                         });
                 });
             let _ = table_outer;
+            }
             {
                 let (old_n, old_e, old_s, old_d) = {
                     let ps = self.pane(side);
@@ -2671,51 +2929,6 @@ impl OpenOpusApp {
                             });
                         });
                 });
-            let _ = table_outer;
-            {
-                let (old_n, old_e, old_s, old_d) = {
-                    let ps = self.pane(side);
-                    (ps.col_name_w, ps.col_ext_w, ps.col_size_w, ps.col_date_w)
-                };
-                if (old_n - name_w).abs() > 0.1
-                    || (old_e - ext_w).abs() > 0.1
-                    || (old_s - size_w).abs() > 0.1
-                    || (old_d - date_w).abs() > 0.1
-                {
-                    let ps = self.pane_mut(side);
-                    ps.col_name_w = name_w;
-                    ps.col_ext_w = ext_w;
-                    ps.col_size_w = size_w;
-                    ps.col_date_w = date_w;
-                    self.config.col_name_w = name_w;
-                    self.config.col_ext_w = ext_w;
-                    self.config.col_size_w = size_w;
-                    self.config.col_date_w = date_w;
-                    save_config(&self.config);
-                }
-            }
-
-            // Highlight drop target & handle drag-and-drop release onto this pane
-            if let Some((drag_src, ref drag_items)) = self.dragging.clone() {
-                if drag_src != side {
-                    let drop_rect = ui.min_rect();
-                    if ui.rect_contains_pointer(drop_rect) {
-                        ui.painter().rect_stroke(
-                            drop_rect,
-                            2.0,
-                            Stroke::new(2.5_f32, p.border_active),
-                            egui::StrokeKind::Inside,
-                        );
-                        if ui.input(|i| i.pointer.any_released()) {
-                            let is_move = ui.input(|i| i.modifiers.shift);
-                            let dest_dir = self.pane(side).tab().path.clone();
-                            self.op_ctrl = OpControl::new();
-                            spawn_copy_or_move(drag_items.clone(), dest_dir, is_move, self.op_tx.clone(), self.op_ctrl.clone());
-                            self.dragging = None;
-                        }
-                    }
-                }
-            }
 
             // Per-pane Status Bar (exact DOpus layout: dirs / files / size + disk free bar)
             let cur_pane_path = self.pane(side).tab().path.clone();
@@ -2879,12 +3092,11 @@ impl OpenOpusApp {
             self.add_selected_to_collection(side, "Marked");
         }
         if let Some(dir_path) = toggle_inline_dir {
-            let show_hidden = self.config.show_hidden;
             let tab = self.pane_mut(side).tab_mut();
             if !tab.expanded_inline.remove(&dir_path) {
                 tab.expanded_inline.insert(dir_path);
             }
-            Self::load_tab_entries(tab, show_hidden);
+            self.spawn_load_pane_tab(side);
         }
         if let Some(idx) = toggle_lock_tab {
             if let Some(t) = self.pane_mut(side).tabs.get_mut(idx) {
@@ -4013,7 +4225,7 @@ impl eframe::App for OpenOpusApp {
         }
 
         self.poll_op_events();
-        self.poll_bg_events();
+        self.poll_bg_events(ctx);
         self.handle_shortcuts(ctx);
         self.update_preview_if_needed(ctx);
 

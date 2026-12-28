@@ -1125,6 +1125,21 @@ fn apply_case(s: &str, mode: BatchCaseMode) -> String {
     }
 }
 
+pub fn is_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    )
+}
+
+pub fn decode_thumbnail_rgba(path: &Path, max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let img = image::open(path).ok()?;
+    let thumb = img.thumbnail(max_dim, max_dim).to_rgba8();
+    let w = thumb.width() as usize;
+    let h = thumb.height() as usize;
+    Some((w, h, thumb.into_raw()))
+}
+
 pub fn load_preview(path: &Path) -> PreviewData {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -1582,6 +1597,13 @@ mod tests {
         // Self-recursion guard
         let err = copy_recursive(&tmp, &tmp.join("sub").join("nested_self"));
         assert!(err.is_err());
+
+        // Thumbnail decode test on real generated PNG
+        let png_path = tmp.join("mini.png");
+        let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([0x22, 0xa9, 0xff, 255]));
+        img.save(&png_path).unwrap();
+        let (tw, th, rgba) = decode_thumbnail_rgba(&png_path, 16).expect("decode_thumbnail_rgba");
+        assert!(tw <= 16 && th <= 16 && rgba.len() == tw * th * 4);
 
         let _ = fs::remove_dir_all(&tmp);
     }

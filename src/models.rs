@@ -57,6 +57,12 @@ pub enum ViewMode {
     FlatView,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    Details,
+    Thumbnails,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabState {
     #[allow(dead_code)]
@@ -71,6 +77,9 @@ pub struct TabState {
     pub sort_col: SortColumn,
     pub sort_order: SortOrder,
     pub view_mode: ViewMode,
+    pub display_mode: DisplayMode,
+    pub loading_dir: bool,
+    pub dir_gen: u64,
     pub history_back: Vec<PathBuf>,
     pub history_forward: Vec<PathBuf>,
     pub error_msg: Option<String>,
@@ -101,6 +110,9 @@ impl TabState {
             sort_col: SortColumn::Name,
             sort_order: SortOrder::Asc,
             view_mode: ViewMode::Standard,
+            display_mode: DisplayMode::Details,
+            loading_dir: false,
+            dir_gen: 0,
             history_back: Vec::new(),
             history_forward: Vec::new(),
             error_msg: None,
