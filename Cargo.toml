@@ -1,12 +1,12 @@
 [package]
 name = "open-opus"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "An open-source dual-pane file manager inspired by Directory Opus, built with Rust and egui."
 license = "MIT"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
 egui_extras = { version = "0.31", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 chrono = { version = "0.4", features = ["serde"] }
