@@ -69,22 +69,40 @@ fn setup_cjk_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn probe_wgpu_adapters() -> (usize, String) {
+    use eframe::wgpu::{Backends, Instance, InstanceDescriptor, InstanceFlags};
+    let inst = Instance::new(&InstanceDescriptor {
+        backends: Backends::DX12 | Backends::VULKAN | Backends::GL,
+        flags: InstanceFlags::empty(),
+        ..Default::default()
+    });
+    let adapters = inst.enumerate_adapters(Backends::DX12 | Backends::VULKAN | Backends::GL);
+    let summary = if adapters.is_empty() {
+        "none".to_string()
+    } else {
+        adapters
+            .iter()
+            .map(|a| {
+                let info = a.get_info();
+                format!("{} ({:?}/{:?})", info.name, info.backend, info.device_type)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    (adapters.len(), summary)
+}
+
 fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
-    use eframe::wgpu::{DeviceType, InstanceDescriptor};
+    use eframe::wgpu::{Backends, DeviceType, InstanceDescriptor, InstanceFlags};
 
     let mut cfg = eframe::egui_wgpu::WgpuConfiguration::default();
     cfg.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(
         eframe::egui_wgpu::WgpuSetupCreateNew {
             instance_descriptor: InstanceDescriptor {
-                backends: eframe::wgpu::Backends::DX12
-                    | eframe::wgpu::Backends::VULKAN
-                    | eframe::wgpu::Backends::GL,
+                backends: Backends::DX12 | Backends::VULKAN | Backends::GL,
+                flags: InstanceFlags::empty(),
                 ..Default::default()
             },
-            // Smart adapter selector:
-            // 1. Prefer real hardware GPU (DiscreteGpu / IntegratedGpu / VirtualGpu)
-            // 2. Automatically fall back to Microsoft Basic Render Driver (WARP CPU)
-            //    so Win11 VMs (PVE, Hyper-V, VMware, RDP) always start cleanly!
             native_adapter_selector: Some(Arc::new(|adapters, surface| {
                 let compatible: Vec<_> = adapters
                     .iter()
@@ -131,11 +149,25 @@ fn main() {
         log_and_show_error("OpenOpus 启动/运行异常", &info.to_string());
     }));
 
+    // Pre-flight probe BEFORE creating the winit EventLoop (only one EventLoop allowed per process on Windows).
+    let (adapter_count, adapter_summary) = probe_wgpu_adapters();
+    let use_wgpu = adapter_count > 0;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenOpus — 开源 Rust 双栏文件管理器")
             .with_inner_size([1360.0, 820.0])
             .with_min_inner_size([860.0, 520.0]),
+        renderer: if use_wgpu {
+            eframe::Renderer::Wgpu
+        } else {
+            eframe::Renderer::Glow
+        },
+        hardware_acceleration: if use_wgpu {
+            eframe::HardwareAcceleration::Preferred
+        } else {
+            eframe::HardwareAcceleration::Off
+        },
         wgpu_options: build_wgpu_options(),
         ..Default::default()
     };
@@ -151,7 +183,13 @@ fn main() {
     ) {
         log_and_show_error(
             "OpenOpus 无法启动 (渲染后端初始化失败)",
-            &format!("{}", err),
+            &format!(
+                "Selected backend: {}\nWGPU probe ({} adapter(s)): {}\n\nError:\n{}\n\n提示: 如果你在无直通显卡的 PVE/Hyper-V 虚拟机中运行，可尝试将显示驱动切换到 VirtIO-GPU，或将 Mesa3D 软件渲染 DLL (opengl32.dll) 放在 exe 同目录。",
+                if use_wgpu { "WGPU (DX12/Vulkan/GL)" } else { "Glow (OpenGL fallback)" },
+                adapter_count,
+                adapter_summary,
+                err
+            ),
         );
     }
 }
