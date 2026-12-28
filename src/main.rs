@@ -144,6 +144,20 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     cfg
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/logo.png");
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = img
+        .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    let (width, height) = resized.dimensions();
+    Some(egui::IconData {
+        rgba: resized.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_and_show_error("OpenOpus 启动/运行异常", &info.to_string());
@@ -153,11 +167,16 @@ fn main() {
     let (adapter_count, adapter_summary) = probe_wgpu_adapters();
     let use_wgpu = adapter_count > 0;
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OpenOpus — 开源 Rust 双栏文件管理器")
+        .with_inner_size([1360.0, 820.0])
+        .with_min_inner_size([860.0, 520.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OpenOpus — 开源 Rust 双栏文件管理器")
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([860.0, 520.0]),
+        viewport,
         renderer: if use_wgpu {
             eframe::Renderer::Wgpu
         } else {

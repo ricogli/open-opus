@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="112" alt="OpenOpus Logo" />
+</p>
+
 # OpenOpus — Open-Source Dual-Pane File Manager (Rust + egui)
 
 **OpenOpus** is a clean-room, open-source, high-performance dual-pane file manager inspired by **Directory Opus 13**, written in pure **Rust** with `egui`. Compiles into a single ~7 MB native Windows executable with zero runtime dependencies.
@@ -68,6 +72,10 @@ open-opus/
 ├── LICENSE
 ├── README.md
 ├── PARITY_CHECKLIST.md
+├── assets/
+│   ├── logo.svg         # Vector source logo
+│   ├── logo.png         # 512x512 transparent logo
+│   └── open-opus.ico    # Multi-size Windows app icon (16..256)
 └── src/
     ├── main.rs          # App entry point & CJK font setup
     ├── models.rs        # Core state models (Pane, Tab, FileEntry, Config, Rules)
