@@ -203,19 +203,59 @@ pub fn find_duplicates(root: &Path, min_size: u64) -> Vec<DuplicateGroup> {
                 by_hash.entry(h).or_default().push(f);
             }
         }
-        for (hash, mut dupes) in by_hash {
-            if dupes.len() >= 2 {
-                dupes.sort();
-                groups.push(DuplicateGroup {
-                    size,
-                    hash,
-                    files: dupes,
-                });
+        for (hash, mut bucket) in by_hash {
+            if bucket.len() < 2 {
+                continue;
+            }
+            bucket.sort();
+            // Stage 3: Exact byte-for-byte verification so 64-bit hash collisions can NEVER cause false duplicate deletion
+            let mut verified_clusters: Vec<Vec<PathBuf>> = Vec::new();
+            for candidate in bucket {
+                let mut placed = false;
+                for cluster in &mut verified_clusters {
+                    if files_are_identical(&cluster[0], &candidate).unwrap_or(false) {
+                        cluster.push(candidate.clone());
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    verified_clusters.push(vec![candidate]);
+                }
+            }
+            for cluster in verified_clusters {
+                if cluster.len() >= 2 {
+                    groups.push(DuplicateGroup {
+                        size,
+                        hash,
+                        files: cluster,
+                    });
+                }
             }
         }
     }
     groups.sort_by(|a, b| (b.size * b.files.len() as u64).cmp(&(a.size * a.files.len() as u64)));
     groups
+}
+
+fn files_are_identical(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut ba = [0u8; 16384];
+    let mut bb = [0u8; 16384];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+        if ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+    }
 }
 
 fn fnv1a_file_hash(path: &Path) -> std::io::Result<u64> {
@@ -522,8 +562,34 @@ pub fn calc_folder_size(path: &Path) -> u64 {
         .sum()
 }
 
+pub fn is_ancestor_path(src: &Path, dst: &Path) -> bool {
+    let norm_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    // dst might not exist yet, so canonicalize its deepest existing ancestor + append remainder
+    let mut cur = dst.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let Some(parent) = cur.parent() else { break };
+        cur = parent.to_path_buf();
+    }
+    let mut norm_dst = fs::canonicalize(&cur).unwrap_or(cur);
+    for seg in tail.into_iter().rev() {
+        norm_dst.push(seg);
+    }
+    norm_dst == norm_src || norm_dst.starts_with(&norm_src)
+}
+
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     if src.is_dir() {
+        if is_ancestor_path(src, dst) {
+            return Err(format!(
+                "无法将目录复制到其自身或子目录中: {} -> {}",
+                src.display(),
+                dst.display()
+            ));
+        }
         fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}: {}", dst.display(), e))?;
         for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
             let child_src = entry.path();
@@ -1513,6 +1579,10 @@ mod tests {
         assert!(bd.iter().any(|(ext, count, _)| ext == "TXT" && *count == 2));
         assert!(bd.iter().any(|(ext, count, _)| ext == "MD" && *count == 1));
 
+        // Self-recursion guard
+        let err = copy_recursive(&tmp, &tmp.join("sub").join("nested_self"));
+        assert!(err.is_err());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
@@ -1730,8 +1800,16 @@ pub fn spawn_extract_zip(archive_path: PathBuf, dest_dir: PathBuf, tx: Sender<Op
 pub fn open_terminal_at(dir: &Path) {
     #[cfg(windows)]
     {
+        let escaped = dir.display().to_string().replace('\'', "''");
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "powershell", "-NoExit", "-Command", &format!("Set-Location -LiteralPath '{}'", dir.display())])
+            .args([
+                "/C",
+                "start",
+                "powershell",
+                "-NoExit",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{}'", escaped),
+            ])
             .spawn();
     }
     #[cfg(not(windows))]

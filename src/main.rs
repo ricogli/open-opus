@@ -5,6 +5,7 @@ mod dopus_config;
 mod fs_ops;
 mod icons;
 mod models;
+mod shell_icons;
 mod theme;
 
 use app::OpenOpusApp;

@@ -16,6 +16,7 @@ use crate::models::{
     PaneState, PreviewData, PreviewKind, SearchHit, SortColumn, SortOrder, SyncDiffItem,
     SyncStatus, TabState, ViewMode,
 };
+use crate::shell_icons::ShellIconCache;
 use crate::theme::{apply_egui_theme, ThemePalette};
 use eframe::egui::{
     self, Align, Context, Key, Layout, RichText, ScrollArea, Sense, Stroke, TextEdit,
@@ -61,12 +62,16 @@ enum ModalState {
     DuplicateFinder {
         root: PathBuf,
         groups: Vec<DuplicateGroup>,
+        scanning: bool,
+        gen_id: u64,
     },
     InstantSearch {
         query: String,
         scope: PathBuf,
         used_everything: bool,
         hits: Vec<SearchHit>,
+        searching: bool,
+        gen_id: u64,
     },
     SaveTabGroup {
         name: String,
@@ -76,6 +81,36 @@ enum ModalState {
         breakdown: Vec<(String, usize, u64)>,
     },
     Help,
+}
+
+#[derive(Debug)]
+enum BgEvent {
+    DuplicatesReady {
+        gen_id: u64,
+        groups: Vec<DuplicateGroup>,
+    },
+    SearchReady {
+        gen_id: u64,
+        used_everything: bool,
+        hits: Vec<SearchHit>,
+    },
+    FolderSizesReady {
+        pane: PaneSide,
+        tab_id: u64,
+        sizes: Vec<(PathBuf, u64)>,
+    },
+    PropsStatsReady {
+        target: PathBuf,
+        dirs: usize,
+        files: usize,
+        total_bytes: u64,
+    },
+    ZipEntriesReady {
+        pane: PaneSide,
+        tab_id: u64,
+        zip_path: PathBuf,
+        result: Result<Vec<FileEntry>, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -104,8 +139,12 @@ pub struct OpenOpusApp {
     status_is_error: bool,
     op_tx: Sender<OpEvent>,
     op_rx: Receiver<OpEvent>,
+    bg_tx: Sender<BgEvent>,
+    bg_rx: Receiver<BgEvent>,
+    bg_gen: u64,
     active_op: Option<ActiveOpProgress>,
     op_ctrl: OpControl,
+    shell_icons: ShellIconCache,
     focus_address_bar: Option<PaneSide>,
     focus_filter_bar: Option<PaneSide>,
     editing_address: Option<PaneSide>,
@@ -144,6 +183,7 @@ impl OpenOpusApp {
         Self::load_tab_entries(&mut right_tab, config.show_hidden);
 
         let (op_tx, op_rx) = channel();
+        let (bg_tx, bg_rx) = channel();
 
         let mut expanded_dirs = HashSet::new();
         for d in &drives {
@@ -191,8 +231,12 @@ impl OpenOpusApp {
             status_is_error: false,
             op_tx,
             op_rx,
+            bg_tx,
+            bg_rx,
+            bg_gen: 1,
             active_op: None,
             op_ctrl: OpControl::new(),
+            shell_icons: ShellIconCache::default(),
             focus_address_bar: None,
             focus_filter_bar: None,
             editing_address: None,
@@ -289,17 +333,29 @@ impl OpenOpusApp {
     }
 
     fn enter_zip_archive(&mut self, side: PaneSide, zip_path: PathBuf) {
-        let show_hidden = self.config.show_hidden;
         let tab = self.pane_mut(side).tab_mut();
         let old = tab.path.clone();
         tab.history_back.push(old);
         tab.history_forward.clear();
         tab.zip_archive = Some(zip_path.clone());
         tab.address_input = zip_path.to_string_lossy().to_string();
+        tab.entries.clear();
+        tab.filtered_indices.clear();
         tab.selected.clear();
         tab.last_clicked_idx = None;
-        Self::load_tab_entries(tab, show_hidden);
-        self.set_status(format!("正在浏览压缩包: {}", zip_path.display()), false);
+        let tab_id = tab.id;
+        let tx = self.bg_tx.clone();
+        let zp = zip_path.clone();
+        std::thread::spawn(move || {
+            let result = read_zip_entries(&zp);
+            let _ = tx.send(BgEvent::ZipEntriesReady {
+                pane: side,
+                tab_id,
+                zip_path: zp,
+                result,
+            });
+        });
+        self.set_status(format!("正在后台读取压缩包: {} ...", zip_path.display()), false);
     }
 
     fn refresh_pane(&mut self, side: PaneSide) {
@@ -357,18 +413,34 @@ impl OpenOpusApp {
 
     fn trigger_duplicate_finder(&mut self) {
         let root = self.pane(self.active_pane).tab().path.clone();
-        let groups = find_duplicates(&root, 1);
-        self.modal = ModalState::DuplicateFinder { root, groups };
+        self.bg_gen += 1;
+        let gen_id = self.bg_gen;
+        let tx = self.bg_tx.clone();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            let groups = find_duplicates(&r, 1);
+            let _ = tx.send(BgEvent::DuplicatesReady { gen_id, groups });
+        });
+        self.modal = ModalState::DuplicateFinder {
+            root,
+            groups: Vec::new(),
+            scanning: true,
+            gen_id,
+        };
     }
 
     fn trigger_instant_search(&mut self) {
         let scope = self.pane(self.active_pane).tab().path.clone();
         self.modal_needs_focus = true;
+        self.bg_gen += 1;
+        let gen_id = self.bg_gen;
         self.modal = ModalState::InstantSearch {
             query: String::new(),
             scope,
             used_everything: false,
             hits: Vec::new(),
+            searching: false,
+            gen_id,
         };
     }
 
@@ -478,27 +550,39 @@ impl OpenOpusApp {
             self.set_status("请先选择一个项目查看属性", true);
             return;
         };
-        let folder_stats = if entry.is_dir {
-            let mut dirs = 0usize;
-            let mut files = 0usize;
-            let mut total = 0u64;
-            for e in walkdir::WalkDir::new(&entry.path).min_depth(1).follow_links(false).into_iter().flatten() {
-                if let Ok(m) = e.metadata() {
-                    if m.is_dir() {
-                        dirs += 1;
-                    } else {
-                        files += 1;
-                        total += m.len();
+        if entry.is_dir {
+            let target = entry.path.clone();
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let mut dirs = 0usize;
+                let mut files = 0usize;
+                let mut total_bytes = 0u64;
+                for e in walkdir::WalkDir::new(&target)
+                    .min_depth(1)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Ok(m) = e.metadata() {
+                        if m.is_dir() {
+                            dirs += 1;
+                        } else {
+                            files += 1;
+                            total_bytes += m.len();
+                        }
                     }
                 }
-            }
-            Some((dirs, files, total))
-        } else {
-            None
-        };
+                let _ = tx.send(BgEvent::PropsStatsReady {
+                    target,
+                    dirs,
+                    files,
+                    total_bytes,
+                });
+            });
+        }
         self.modal = ModalState::Properties {
             entry,
-            folder_stats,
+            folder_stats: None,
         };
     }
 
@@ -588,19 +672,143 @@ impl OpenOpusApp {
 
     fn calc_selected_folder_sizes(&mut self) {
         let side = self.active_pane;
-        let show_hidden = self.config.show_hidden;
-        let tab = self.pane_mut(side).tab_mut();
-        let selected = tab.selected.clone();
-        let mut count = 0usize;
-        for entry in &mut tab.entries {
-            if entry.is_dir && (selected.is_empty() || selected.contains(&entry.path)) {
-                entry.size = calc_folder_size(&entry.path);
-                entry.folder_size_computed = true;
-                count += 1;
+        let tab = self.pane(side).tab();
+        let tab_id = tab.id;
+        let selected = &tab.selected;
+        let targets: Vec<PathBuf> = tab
+            .entries
+            .iter()
+            .filter(|e| e.is_dir && (selected.is_empty() || selected.contains(&e.path)))
+            .map(|e| e.path.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let n = targets.len();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let sizes: Vec<(PathBuf, u64)> = targets
+                .into_iter()
+                .map(|p| {
+                    let sz = calc_folder_size(&p);
+                    (p, sz)
+                })
+                .collect();
+            let _ = tx.send(BgEvent::FolderSizesReady {
+                pane: side,
+                tab_id,
+                sizes,
+            });
+        });
+        self.set_status(format!("正在后台计算 {} 个文件夹大小...", n), false);
+    }
+
+    fn poll_bg_events(&mut self) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::DuplicatesReady { gen_id, groups } => {
+                    if let ModalState::DuplicateFinder {
+                        root,
+                        gen_id: cur_gen,
+                        ..
+                    } = &self.modal
+                    {
+                        if *cur_gen == gen_id {
+                            self.modal = ModalState::DuplicateFinder {
+                                root: root.clone(),
+                                groups,
+                                scanning: false,
+                                gen_id,
+                            };
+                        }
+                    }
+                }
+                BgEvent::SearchReady {
+                    gen_id,
+                    used_everything,
+                    hits,
+                } => {
+                    if let ModalState::InstantSearch {
+                        query,
+                        scope,
+                        gen_id: cur_gen,
+                        ..
+                    } = &self.modal
+                    {
+                        if *cur_gen == gen_id {
+                            self.modal = ModalState::InstantSearch {
+                                query: query.clone(),
+                                scope: scope.clone(),
+                                used_everything,
+                                hits,
+                                searching: false,
+                                gen_id,
+                            };
+                        }
+                    }
+                }
+                BgEvent::FolderSizesReady {
+                    pane,
+                    tab_id,
+                    sizes,
+                } => {
+                    let show_hidden = self.config.show_hidden;
+                    let count = sizes.len();
+                    if let Some(tab) = self.pane_mut(pane).tabs.iter_mut().find(|t| t.id == tab_id) {
+                        for (p, sz) in sizes {
+                            if let Some(e) = tab.entries.iter_mut().find(|e| e.path == p) {
+                                e.size = sz;
+                                e.folder_size_computed = true;
+                            }
+                        }
+                        tab.apply_sort_and_filter(show_hidden);
+                    }
+                    self.set_status(format!("后台计算完成: {} 个文件夹", count), false);
+                }
+                BgEvent::PropsStatsReady {
+                    target,
+                    dirs,
+                    files,
+                    total_bytes,
+                } => {
+                    if let ModalState::Properties {
+                        entry,
+                        folder_stats,
+                    } = &mut self.modal
+                    {
+                        if entry.path == target {
+                            *folder_stats = Some((dirs, files, total_bytes));
+                        }
+                    }
+                }
+                BgEvent::ZipEntriesReady {
+                    pane,
+                    tab_id,
+                    zip_path,
+                    result,
+                } => {
+                    let show_hidden = self.config.show_hidden;
+                    if let Some(tab) = self.pane_mut(pane).tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if tab.zip_archive.as_ref() == Some(&zip_path) {
+                            match result {
+                                Ok(entries) => {
+                                    tab.entries = entries;
+                                    tab.apply_sort_and_filter(show_hidden);
+                                    self.set_status(
+                                        format!("已打开压缩包: {}", zip_path.display()),
+                                        false,
+                                    );
+                                }
+                                Err(e) => {
+                                    tab.error_msg = Some(e.clone());
+                                    self.set_status(format!("读取压缩包失败: {}", e), true);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        tab.apply_sort_and_filter(show_hidden);
-        self.set_status(format!("已计算 {} 个文件夹大小", count), false);
     }
 
     fn poll_op_events(&mut self) {
@@ -626,6 +834,7 @@ impl OpenOpusApp {
                     error,
                 } => {
                     self.active_op = None;
+                    self.disk_space_cache.clear();
                     if refresh_left {
                         self.refresh_pane(PaneSide::Left);
                     }
@@ -939,6 +1148,7 @@ impl OpenOpusApp {
                 .on_hover_text("刷新双栏")
                 .clicked()
             {
+                self.disk_space_cache.clear();
                 self.refresh_pane(PaneSide::Left);
                 self.refresh_pane(PaneSide::Right);
                 self.drives = list_drives();
@@ -2032,12 +2242,15 @@ impl OpenOpusApp {
                                             set_active = true;
                                         }
                                         draw_folder_icon(ui, egui::Color32::from_rgb(0xf6, 0xc9, 0x45));
-                                    } else if entry.ext.eq_ignore_ascii_case("zip") {
-                                        ui.add_space(11.0);
-                                        draw_zip_icon(ui);
                                     } else {
                                         ui.add_space(11.0);
-                                        draw_file_icon(ui, name_color);
+                                        if let Some(tex) = self.shell_icons.get_icon(ui.ctx(), &entry.path, &entry.ext, false) {
+                                            ui.image((tex.id(), Vec2::new(14.0, 14.0)));
+                                        } else if entry.ext.eq_ignore_ascii_case("zip") {
+                                            draw_zip_icon(ui);
+                                        } else {
+                                            draw_file_icon(ui, name_color);
+                                        }
                                     }
                                     ui.add_space(4.0);
                                     let resp = ui.add(
@@ -2985,7 +3198,52 @@ impl OpenOpusApp {
                         });
 
                         ui.separator();
-                        ui.label(RichText::new("实时预览:").strong());
+                        // Conflict pre-check: detect duplicate new names or collisions with existing files
+                        let proposed: Vec<String> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, e)| compute_batch_new_name(e, idx, &rule))
+                            .collect();
+                        let mut name_counts: HashMap<String, usize> = HashMap::new();
+                        for n in &proposed {
+                            *name_counts.entry(n.to_lowercase()).or_insert(0) += 1;
+                        }
+                        let src_set: HashSet<String> = entries.iter().map(|e| e.name.to_lowercase()).collect();
+                        let mut conflict_count = 0usize;
+                        let conflicts: Vec<Option<&'static str>> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, e)| {
+                                let new_name = &proposed[idx];
+                                if new_name.trim().is_empty() {
+                                    conflict_count += 1;
+                                    return Some("空名称");
+                                }
+                                if name_counts.get(&new_name.to_lowercase()).copied().unwrap_or(0) > 1 {
+                                    conflict_count += 1;
+                                    return Some("组内重名冲突");
+                                }
+                                if new_name != &e.name && !src_set.contains(&new_name.to_lowercase()) {
+                                    if let Some(parent) = e.path.parent() {
+                                        if parent.join(new_name).exists() {
+                                            conflict_count += 1;
+                                            return Some("目标已存在");
+                                        }
+                                    }
+                                }
+                                None
+                            })
+                            .collect();
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("实时预览:").strong());
+                            if conflict_count > 0 {
+                                ui.colored_label(
+                                    p.danger,
+                                    format!("⚠ 检测到 {} 处命名冲突，请调整规则后再执行", conflict_count),
+                                );
+                            }
+                        });
 
                         ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                             TableBuilder::new(ui)
@@ -3004,16 +3262,21 @@ impl OpenOpusApp {
                                     body.rows(20.0, entries.len(), |mut row| {
                                         let idx = row.index();
                                         let entry = &entries[idx];
-                                        let new_name = compute_batch_new_name(entry, idx, &rule);
-                                        let changed = new_name != entry.name;
+                                        let new_name = &proposed[idx];
+                                        let changed = new_name != &entry.name;
+                                        let conflict = conflicts[idx];
                                         row.col(|ui| {
                                             ui.label(&entry.name);
                                         });
                                         row.col(|ui| {
-                                            ui.colored_label(
-                                                if changed { p.success } else { p.text_secondary },
-                                                new_name,
-                                            );
+                                            if let Some(reason) = conflict {
+                                                ui.colored_label(p.danger, format!("{} [{}]", new_name, reason));
+                                            } else {
+                                                ui.colored_label(
+                                                    if changed { p.success } else { p.text_secondary },
+                                                    new_name,
+                                                );
+                                            }
                                         });
                                     });
                                 });
@@ -3021,7 +3284,10 @@ impl OpenOpusApp {
 
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.button("执行重命名").clicked() {
+                            if ui
+                                .add_enabled(conflict_count == 0, egui::Button::new("执行重命名"))
+                                .clicked()
+                            {
                                 apply = true;
                             }
                             if ui.button("取消").clicked() {
@@ -3106,6 +3372,11 @@ impl OpenOpusApp {
                                         total_b
                                     ));
                                     ui.end_row();
+                                } else if entry.is_dir {
+                                    ui.strong("统计:");
+                                    ui.label("正在后台统计目录大小...");
+                                    ui.end_row();
+                                    ctx.request_repaint();
                                 } else {
                                     ui.strong("大小:");
                                     ui.label(format!(
@@ -3285,7 +3556,12 @@ impl OpenOpusApp {
                     };
                 }
             }
-            ModalState::DuplicateFinder { root, groups } => {
+            ModalState::DuplicateFinder {
+                root,
+                groups,
+                scanning,
+                gen_id,
+            } => {
                 let mut close = false;
                 let mut rescan = false;
                 let mut delete_dupes: Option<Vec<PathBuf>> = None;
@@ -3294,7 +3570,7 @@ impl OpenOpusApp {
                     .map(|g| g.size * g.files.len().saturating_sub(1) as u64)
                     .sum();
 
-                egui::Window::new("重复文件查找器 (Duplicate Finder)")
+                egui::Window::new("重复文件查找器 (逐字节验证 · 后台异步)")
                     .collapsible(false)
                     .default_width(760.0)
                     .default_height(460.0)
@@ -3302,23 +3578,33 @@ impl OpenOpusApp {
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("扫描目录: {}", root.display())).small().color(p.text_status));
-                            if ui.button("重新扫描").clicked() {
+                            if !scanning && ui.button("重新扫描").clicked() {
                                 rescan = true;
                             }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "共发现 {} 组重复文件 · 可回收冗余空间 {}",
-                                groups.len(),
-                                crate::fs_ops::format_size(total_wasted)
-                            ))
-                            .strong()
-                            .color(p.text_primary),
-                        );
+                        if scanning {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("正在后台扫描并逐字节校验重复文件（界面保持响应）...");
+                            });
+                            ctx.request_repaint();
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "共发现 {} 组经逐字节验证的重复文件 · 可回收冗余空间 {}",
+                                    groups.len(),
+                                    crate::fs_ops::format_size(total_wasted)
+                                ))
+                                .strong()
+                                .color(p.text_primary),
+                            );
+                        }
                         ui.separator();
 
                         ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
-                            if groups.is_empty() {
+                            if scanning {
+                                ui.label("扫描中，请稍候...");
+                            } else if groups.is_empty() {
                                 ui.label("未发现重复文件。");
                             } else {
                                 for (gi, grp) in groups.iter().enumerate() {
@@ -3349,7 +3635,8 @@ impl OpenOpusApp {
                         });
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if !groups.is_empty()
+                            if !scanning
+                                && !groups.is_empty()
                                 && ui
                                     .button(RichText::new("保留每组第1个，其余移至回收站").color(p.danger))
                                     .clicked()
@@ -3373,27 +3660,42 @@ impl OpenOpusApp {
                     spawn_delete(items, true, self.op_tx.clone(), self.op_ctrl.clone());
                     self.modal = ModalState::None;
                 } else if rescan {
-                    let new_groups = find_duplicates(&root, 1);
+                    self.bg_gen += 1;
+                    let new_gen = self.bg_gen;
+                    let tx = self.bg_tx.clone();
+                    let r = root.clone();
+                    std::thread::spawn(move || {
+                        let groups = find_duplicates(&r, 1);
+                        let _ = tx.send(BgEvent::DuplicatesReady {
+                            gen_id: new_gen,
+                            groups,
+                        });
+                    });
                     self.modal = ModalState::DuplicateFinder {
                         root,
-                        groups: new_groups,
+                        groups: Vec::new(),
+                        scanning: true,
+                        gen_id: new_gen,
                     };
                 } else if close {
+                    let _ = gen_id;
                     self.modal = ModalState::None;
                 }
             }
             ModalState::InstantSearch {
                 mut query,
                 scope,
-                mut used_everything,
-                mut hits,
+                used_everything,
+                hits,
+                mut searching,
+                mut gen_id,
             } => {
                 let mut close = false;
                 let mut run_search = false;
                 let mut jump_to: Option<PathBuf> = None;
                 let mut save_to_col = false;
 
-                egui::Window::new("瞬时搜索 (Everything / Rust WalkDir)")
+                egui::Window::new("瞬时搜索 (Everything / 后台异步 WalkDir)")
                     .collapsible(false)
                     .default_width(760.0)
                     .default_height(460.0)
@@ -3420,16 +3722,24 @@ impl OpenOpusApp {
                                 save_to_col = true;
                             }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "范围: {} · 引擎: {} · 命中 {} 项",
-                                scope.display(),
-                                if used_everything { "Everything (es.exe)" } else { "Rust WalkDir" },
-                                hits.len()
-                            ))
-                            .small()
-                            .color(p.text_secondary),
-                        );
+                        if searching {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("正在后台搜索...");
+                            });
+                            ctx.request_repaint();
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "范围: {} · 引擎: {} · 命中 {} 项",
+                                    scope.display(),
+                                    if used_everything { "Everything (es.exe)" } else { "Rust WalkDir (异步)" },
+                                    hits.len()
+                                ))
+                                .small()
+                                .color(p.text_secondary),
+                            );
+                        }
                         ui.separator();
 
                         ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
@@ -3475,10 +3785,21 @@ impl OpenOpusApp {
                         }
                     });
 
-                if run_search {
-                    let (new_hits, used_es) = search_files(&query, &scope, 300);
-                    hits = new_hits;
-                    used_everything = used_es;
+                if run_search && !query.trim().is_empty() {
+                    self.bg_gen += 1;
+                    gen_id = self.bg_gen;
+                    searching = true;
+                    let tx = self.bg_tx.clone();
+                    let q = query.clone();
+                    let sc = scope.clone();
+                    std::thread::spawn(move || {
+                        let (new_hits, used_es) = search_files(&q, &sc, 300);
+                        let _ = tx.send(BgEvent::SearchReady {
+                            gen_id,
+                            used_everything: used_es,
+                            hits: new_hits,
+                        });
+                    });
                 }
                 if save_to_col {
                     let paths: Vec<PathBuf> = hits.iter().map(|h| h.path.clone()).collect();
@@ -3504,6 +3825,8 @@ impl OpenOpusApp {
                         scope,
                         used_everything,
                         hits,
+                        searching,
+                        gen_id,
                     };
                 }
             }
@@ -3690,6 +4013,7 @@ impl eframe::App for OpenOpusApp {
         }
 
         self.poll_op_events();
+        self.poll_bg_events();
         self.handle_shortcuts(ctx);
         self.update_preview_if_needed(ctx);
 
@@ -4032,16 +4356,4 @@ impl eframe::App for OpenOpusApp {
     }
 }
 
-#[allow(dead_code)]
-fn file_icon(ext: &str) -> &'static str {
-    match ext.to_lowercase().as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "🖼",
-        "mp4" | "mkv" | "avi" | "mov" | "mp3" | "flac" | "wav" => "🎵",
-        "zip" | "rar" | "7z" | "tar" | "gz" => "📦",
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" => "📄",
-        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "json" | "toml" | "yaml" | "yml" | "md"
-        | "html" | "css" | "sql" | "c" | "cpp" | "go" | "java" => "📝",
-        "exe" | "msi" | "bat" | "cmd" | "ps1" | "sh" => "⚙",
-        _ => "📃",
-    }
-}
+
