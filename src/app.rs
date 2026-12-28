@@ -862,49 +862,49 @@ impl OpenOpusApp {
         ui.horizontal_wrapped(|ui| {
             // Flush-left flat DOpus operations toolbar (zero extra branding clutter)
 
-            if tool_button(ui, ToolIcon::Copy, "复制 (F5)", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Copy, "复制 (F5)", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("复制到对侧面板 (F5)")
                 .clicked()
             {
                 self.trigger_copy_or_move(false);
             }
-            if tool_button(ui, ToolIcon::Move, "移动 (F6)", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Move, "移动 (F6)", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("移动到对侧面板 (F6)")
                 .clicked()
             {
                 self.trigger_copy_or_move(true);
             }
-            if tool_button(ui, ToolIcon::NewFolder, "新建目录", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::NewFolder, "新建目录", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("新建文件夹 (F7)")
                 .clicked()
             {
                 self.trigger_new_folder();
             }
-            if tool_button(ui, ToolIcon::Rename, "重命名", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Rename, "重命名", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("重命名 (F2)")
                 .clicked()
             {
                 self.trigger_rename();
             }
-            if tool_button(ui, ToolIcon::BatchRename, "批量重命名", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::BatchRename, "批量重命名", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("支持正则的批量重命名 (Ctrl+R)")
                 .clicked()
             {
                 self.trigger_batch_rename();
             }
-            if tool_button(ui, ToolIcon::Delete, "删除", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Delete, "删除", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("移至回收站 / 删除 (F8)")
                 .clicked()
             {
                 self.trigger_delete();
             }
-            if tool_button(ui, ToolIcon::Zip, "打包ZIP", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Zip, "打包ZIP", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("将所选项压缩为 ZIP")
                 .clicked()
             {
                 self.trigger_archive_zip();
             }
-            if tool_button(ui, ToolIcon::Info, "属性", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Info, "属性", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("查看所选项属性 (Alt+Enter)")
                 .clicked()
             {
@@ -913,7 +913,7 @@ impl OpenOpusApp {
 
             ui.separator();
 
-            if tool_button(ui, ToolIcon::Sync, "同步对比", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Sync, "同步对比", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("对比左右两侧目录差异 (Ctrl+S)")
                 .clicked()
             {
@@ -921,21 +921,21 @@ impl OpenOpusApp {
             }
 
             let flat_active = self.pane(self.active_pane).tab().view_mode == ViewMode::FlatView;
-            if tool_button(ui, ToolIcon::FlatView, "平铺视图", flat_active, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::FlatView, "平铺视图", flat_active, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("Flat View 递归展开子目录文件 (Ctrl+B)")
                 .clicked()
             {
                 self.toggle_flat_view();
             }
 
-            if tool_button(ui, ToolIcon::CalcSize, "目录大小", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::CalcSize, "目录大小", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("计算所选或全部目录大小 (Space)")
                 .clicked()
             {
                 self.calc_selected_folder_sizes();
             }
 
-            if tool_button(ui, ToolIcon::Refresh, "刷新", false, p.bg_button, p.bg_row_selected, p.border_subtle)
+            if tool_button(ui, ToolIcon::Refresh, "刷新", false, p.text_primary, p.bg_row_selected, p.border_subtle)
                 .on_hover_text("刷新双栏")
                 .clicked()
             {
@@ -954,8 +954,9 @@ impl OpenOpusApp {
                     save_config(&self.config);
                 }
                 let toggle_btn = |ui: &mut Ui, label: &str, active: bool| -> egui::Response {
+                    let fg = if active { egui::Color32::WHITE } else { p.text_primary };
                     ui.add(
-                        egui::Button::new(RichText::new(label).small().color(egui::Color32::WHITE))
+                        egui::Button::new(RichText::new(label).small().color(fg))
                             .fill(if active { p.bg_row_selected } else { p.bg_button })
                             .stroke(Stroke::new(
                                 1.0_f32,
@@ -1338,8 +1339,12 @@ impl OpenOpusApp {
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let nav_fg = egui::Color32::WHITE;
-                        let nav_dim = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 95);
+                        let nav_fg = p.text_primary;
+                        let nav_dim = if self.config.dark_mode {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(40, 50, 65, 90)
+                        };
                         let can_back = !self.pane(side).tab().history_back.is_empty();
                         let can_fwd = !self.pane(side).tab().history_forward.is_empty();
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -1413,11 +1418,27 @@ impl OpenOpusApp {
                         let show_filter_box = filter_non_empty || self.focus_filter_bar == Some(side);
                         let reserve_right = if show_filter_box { 126.0 } else { 4.0 };
                         let bc_avail = (ui.available_width() - reserve_right).max(90.0);
-                        // Authentic Directory Opus 13 sunken dark path field (#000a14) inside the green/orange location bar
-                        let path_field_bg = egui::Color32::from_rgb(0x00, 0x0a, 0x14);
-                        let path_field_border = egui::Color32::from_rgb(0x00, 0x81, 0xd7);
-                        let cyan_arrow = egui::Color32::from_rgb(0x22, 0xa9, 0xff);
-                        let seg_hover_bg = egui::Color32::from_rgba_unmultiplied(0x00, 0x62, 0xb3, 0xaa);
+                        // Authentic Directory Opus 13 sunken path field (adapts to dark & light modes)
+                        let path_field_bg = if self.config.dark_mode {
+                            egui::Color32::from_rgb(0x00, 0x0a, 0x14)
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let path_field_border = if self.config.dark_mode {
+                            egui::Color32::from_rgb(0x00, 0x81, 0xd7)
+                        } else {
+                            egui::Color32::from_rgb(0x98, 0xb0, 0xc8)
+                        };
+                        let cyan_arrow = if self.config.dark_mode {
+                            egui::Color32::from_rgb(0x22, 0xa9, 0xff)
+                        } else {
+                            egui::Color32::from_rgb(0x00, 0x66, 0xcc)
+                        };
+                        let seg_hover_bg = if self.config.dark_mode {
+                            egui::Color32::from_rgba_unmultiplied(0x00, 0x62, 0xb3, 0xaa)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(0x00, 0x78, 0xd4, 0x30)
+                        };
 
                         egui::Frame::new()
                             .fill(path_field_bg)
@@ -1487,7 +1508,7 @@ impl OpenOpusApp {
                                                         let galley = ui.painter().layout_no_wrap(
                                                             label.clone(),
                                                             egui::FontId::proportional(12.0),
-                                                            egui::Color32::WHITE,
+                                                            p.text_primary,
                                                         );
                                                         let sz = egui::vec2(galley.size().x + 8.0, 17.0);
                                                         let (srect, sresp) = ui.allocate_exact_size(sz, Sense::click());
@@ -1504,7 +1525,7 @@ impl OpenOpusApp {
                                                         ui.painter().galley(
                                                             egui::pos2(srect.left() + 4.0, srect.center().y - galley.size().y * 0.5),
                                                             galley,
-                                                            egui::Color32::WHITE,
+                                                            p.text_primary,
                                                         );
                                                         let sresp = sresp.on_hover_text(seg_path.to_string_lossy());
                                                         if sresp.clicked() {
@@ -1722,7 +1743,12 @@ impl OpenOpusApp {
                         .column(Column::exact(date_w))
                         .column(Column::remainder().at_least(trailing_w))
                         .header(21.0, |mut header| {
-                            let hdr_border = egui::Color32::from_rgb(0x50, 0xb4, 0xff);
+                            let hdr_border = if self.config.dark_mode {
+                                egui::Color32::from_rgb(0x50, 0xb4, 0xff)
+                            } else {
+                                egui::Color32::from_rgb(0x98, 0xb2, 0xcf)
+                            };
+                            let hdr_text_col = p.text_primary;
                             let hdr_btn = |ui: &mut Ui, label: String, centered: bool, draw_left_sep: bool, col_idx: u8, resize_delta: &mut Option<(u8, f32)>| -> egui::Response {
                                 let r = ui.max_rect();
                                 ui.painter().rect_filled(r, 0.0, p.bg_table_header);
@@ -1732,7 +1758,7 @@ impl OpenOpusApp {
                                             egui::Button::new(
                                                 RichText::new(label)
                                                     .size(12.0)
-                                                    .color(egui::Color32::WHITE),
+                                                    .color(hdr_text_col),
                                             )
                                             .fill(egui::Color32::TRANSPARENT)
                                             .stroke(Stroke::NONE),
@@ -1746,7 +1772,7 @@ impl OpenOpusApp {
                                             egui::Button::new(
                                                 RichText::new(label)
                                                     .size(12.0)
-                                                    .color(egui::Color32::WHITE),
+                                                    .color(hdr_text_col),
                                             )
                                             .fill(egui::Color32::TRANSPARENT)
                                             .stroke(Stroke::NONE),

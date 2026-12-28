@@ -225,12 +225,21 @@ pub fn paint_tool_icon(p: &egui::Painter, rect: Rect, icon: ToolIcon) {
     }
 }
 
-/// Renders a crisp FLAT Directory Opus 13-style toolbar button (transparent at rest, cyan frame on hover/active).
-pub fn tool_button(ui: &mut Ui, icon: ToolIcon, label: &str, active: bool, _fill: Color32, active_fill: Color32, _border: Color32) -> egui::Response {
+/// Renders a crisp FLAT Directory Opus 13-style toolbar button (adapts cleanly to both Dark and Light themes).
+pub fn tool_button(
+    ui: &mut Ui,
+    icon: ToolIcon,
+    label: &str,
+    active: bool,
+    text_color: Color32,
+    active_fill: Color32,
+    _border: Color32,
+) -> egui::Response {
+    let fg = if active { Color32::WHITE } else { text_color };
     let text_galley = ui.painter().layout_no_wrap(
         label.to_string(),
         egui::FontId::proportional(12.0),
-        Color32::WHITE,
+        fg,
     );
     let desired = Vec2::new(text_galley.size().x + 26.0, 22.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
@@ -239,7 +248,7 @@ pub fn tool_button(ui: &mut Ui, icon: ToolIcon, label: &str, active: bool, _fill
         p.rect_filled(rect, 2.0, active_fill);
         p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(0x22, 0xa9, 0xff)), egui::StrokeKind::Inside);
     } else if resp.hovered() {
-        p.rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(0x00, 0x87, 0xe1, 0x45));
+        p.rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(0x00, 0x87, 0xe1, 0x35));
         p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x22, 0xa9, 0xff, 0xb0)), egui::StrokeKind::Inside);
     }
     let icon_rect = Rect::from_center_size(Pos2::new(rect.left() + 10.5, rect.center().y), Vec2::new(13.0, 13.0));
@@ -247,7 +256,7 @@ pub fn tool_button(ui: &mut Ui, icon: ToolIcon, label: &str, active: bool, _fill
     p.galley(
         Pos2::new(rect.left() + 20.0, rect.center().y - text_galley.size().y * 0.5),
         text_galley,
-        Color32::WHITE,
+        fg,
     );
     resp
 }
